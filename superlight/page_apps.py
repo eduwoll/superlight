@@ -65,16 +65,30 @@ class Catalog:
         self.by_id = {}
         self.by_program = {}
         self.units = {}
+        hidden = []
         for info in Gio.AppInfo.get_all():
             identifier = (info.get_id() or "").removesuffix(".desktop")
-            if not identifier or not info.should_show():
+            if not identifier:
+                continue
+            executable = info.get_executable()
+            program = os.path.basename(executable).lower() if executable else ""
+            if program in GENERIC_PROGRAMS:
+                program = ""
+            if not info.should_show():
+                # An application hidden from the menus can still be the one a systemd unit is named after, like
+                # the entry Chrome uses for its web apps. Remember it to find the application that is shown.
+                hidden.append((identifier, program, info.get_display_name()))
                 continue
             app = App(identifier, info.get_display_name(), info.get_icon())
             self.by_id[identifier.lower()] = app
-            executable = info.get_executable()
-            program = os.path.basename(executable).lower() if executable else ""
-            if program and program not in GENERIC_PROGRAMS:
+            if program:
                 self.by_program.setdefault(program, app)
+        for identifier, program, name in hidden:
+            app = self.by_program.get(program) if program else None
+            if app is None:
+                app = next((app for app in self.by_id.values() if app.name == name), None)
+            if app is not None:
+                self.by_id[identifier.lower()] = app
 
     def from_unit(self, unit):
         """Returns the application that was started in this systemd unit, or None."""
