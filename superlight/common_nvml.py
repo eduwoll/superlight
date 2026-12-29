@@ -155,26 +155,16 @@ class Nvml:
         self.pynvml = pynvml
         self.devices = []
 
-    def usage(self):
-        """Returns a list of (percentage of use, name) for the GPUs that can be read."""
-        readings = []
-        for device in self.devices:
-            value = device.usage()
-            if value is not None:
-                readings.append((value, device.name))
-        return readings
-
-    def temperature(self):
-        """Returns the highest temperature of the GPUs in degrees Celsius, or None if it can't be read."""
-        values = [value for device in self.devices if (value := device.temperature()) is not None]
-        return max(values) if values else None
+    def short_names(self):
+        """Returns a name for each GPU without the brand, numbered if several GPUs have the same name."""
+        names = [device.name.removeprefix("NVIDIA ") for device in self.devices]
+        return [name if names.count(name) == 1 else "%s #%d" % (name, names[:index + 1].count(name))
+                for index, name in enumerate(names)]
 
     def fans(self):
         """Returns a list of (name, speed) for each fan of the GPUs, in revolutions per minute."""
-        speeds = self.fan_speeds()
-        if len(speeds) == 1:
-            return [(_("GPU"), speeds[0])]
-        return [("%s %d" % (_("GPU"), index + 1), speed) for index, speed in enumerate(speeds)]
+        names = self.short_names() if len(self.devices) > 1 else [_("GPU")]
+        return [(name, speed) for device, name in zip(self.devices, names) for speed in device.fan_speeds()]
 
     def fan_speeds(self):
         """Returns the speed of each fan of the GPUs in revolutions per minute, or None for a fan that can't be
