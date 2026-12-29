@@ -18,6 +18,8 @@ SERIES = (("CPU", rgb("#3373D9")),
           ("GPU", rgb("#9959BF")),
           ("Memory", rgb("#D94040")),
           ("Swap", rgb("#1A8C52")))
+# The colors of the GPUs, when there are several of them
+GPU_COLORS = (rgb("#9959BF"), rgb("#1AA6B8"), rgb("#D9A91A"), rgb("#D95FA8"))
 NETWORK_SERIES = (("Received", rgb("#3373D9")), ("Sent", rgb("#E6801A")))
 DISK_SERIES = (("Read", rgb("#3373D9")), ("Written", rgb("#E6801A")))
 TEMPERATURE_SERIES = {"cpu": ("CPU", rgb("#3373D9")),
@@ -270,23 +272,43 @@ class Graph(Gtk.DrawingArea):
         return False
 
 
+def usage_cards():
+    """Returns the cards in /sys/class/drm whose driver reports how busy the GPU is."""
+    cards = []
+    for card in os.listdir("/sys/class/drm"):
+        if not card.startswith("card") or not card[4:].isdigit():
+            continue
+        path = f"/sys/class/drm/{card}"
+        driver = os.path.basename(os.path.realpath(f"{path}/device/driver"))
+        if ((driver == "amdgpu" and os.path.exists(f"{path}/device/gpu_busy_percent"))
+                or (driver == "i915" and os.path.exists(f"{path}/power/rc6_residency_ms"))):
+            cards.append(card)
+    return sorted(cards, key=lambda card: int(card[4:]))
+
+
 class CpuGraph(Graph):
-    """Usage in percent of the CPU, the GPU, the memory and the swap. Call refresh() regularly to add a reading."""
+    """Usage in percent of the CPU, each GPU, the memory and the swap. Call refresh() regularly to add a reading."""
 
     tick_options = (5, 2, 1)
 
     def __init__(self):
-        super().__init__(SERIES)
+        # The NVIDIA driver doesn't report the usage of its GPUs like the others do. NVML does.
+        nvml = common_nvml.get()
+        # The GPUs that report their usage, as (card in /sys/class/drm or NVML device, name)
+        self.gpus = [(card, gpu_name(os.path.realpath(f"/sys/class/drm/{card}/device"))) for card in usage_cards()]
+        if nvml is not None:
+            self.gpus += [(device, device.name) for device in nvml.devices]
+        # Without any of them, a single entry says that the usage is unavailable
+        count = max(1, len(self.gpus))
+        gpu_series = tuple(("GPU", GPU_COLORS[index % len(GPU_COLORS)]) for index in range(count))
+        super().__init__(SERIES[:1] + gpu_series + SERIES[2:])
         self.memory_usage = read_memory_usage()
-        self.gpu_usage = (None, None)
-        self.current_usage = (0, None, 0, 0)
+        self.current_usage = (0,) + (None,) * count + (0, 0)
         self.previous = read_cpu_times()
         # Intel's i915 driver does not expose gpu_busy_percent.  Its RC6
         # residency counter lets us derive the proportion of time the GPU was
         # awake between refreshes instead.
         self.previous_gpu_rc6 = {}
-        # The NVIDIA driver doesn't report the usage of its GPUs like the others do. NVML does.
-        self.nvml = common_nvml.get()
 
     def refresh(self):
         idle, total = read_cpu_times()
@@ -296,10 +318,11 @@ class CpuGraph(Graph):
         self.previous = (idle, total)
         self.memory_usage = read_memory_usage()
         memory_used, memory_total, swap_used, swap_total = self.memory_usage
-        # Read the busy percentage of each GPU, and keep the busiest one with its name
-        readings = []
-        for card in os.listdir("/sys/class/drm"):
-            if not card.startswith("card") or not card[4:].isdigit():
+        # Read the busy percentage of each GPU
+        readings = {}
+        for card, _name in self.gpus:
+            if not isinstance(card, str):
+                readings[card] = card.usage()
                 continue
             path = os.path.realpath(f"/sys/class/drm/{card}/device")
             busy_path = f"{path}/gpu_busy_percent"
@@ -311,7 +334,7 @@ class CpuGraph(Graph):
                     with open(busy_path) as source:
                         value = float(source.read())
                     if 0 <= value <= 100:
-                        readings.append((value, gpu_name(path)))
+                        readings[card] = value
                 except (OSError, ValueError):
                     continue
             elif driver == "i915":
@@ -337,15 +360,12 @@ class CpuGraph(Graph):
                     elapsed = (now - previous[0]) * 1000
                     sleep = residency - previous[1]
                     if elapsed > 0 and 0 <= sleep <= elapsed:
-                        readings.append((100 * (elapsed - sleep) / elapsed, gpu_name(path)))
+                        readings[card] = 100 * (elapsed - sleep) / elapsed
                 except (OSError, ValueError):
                     continue
-        # The NVIDIA driver has no gpu_busy_percent. NVML reports the usage of those GPUs instead.
-        if self.nvml is not None:
-            readings.extend(self.nvml.usage())
-        self.gpu_usage = max(readings) if readings else (None, None)
+        gpu_usage = tuple(readings.get(gpu) for gpu, _name in self.gpus) or (None,)
         self.add_sample((max(0, min(100, usage)),
-                         self.gpu_usage[0],
+                         *gpu_usage,
                          100 * memory_used / memory_total if memory_total else 0,
                          100 * swap_used / swap_total if swap_total else 0))
 
@@ -454,29 +474,35 @@ class TemperatureGraph(Graph):
                         chosen = matches[0]
                         break
                 self.sensors[kind].append(f"{directory}/{chosen}")
-        # The NVIDIA driver has no hwmon sensors. NVML reports the temperature of those GPUs instead, but only
-        # when no other driver already reports a GPU temperature.
-        self.nvml = None if self.sensors["gpu"] else common_nvml.get()
+        # The NVIDIA driver has no hwmon sensors. NVML reports the temperature of each of those GPUs instead.
+        nvml = common_nvml.get()
+        devices = nvml.devices if nvml is not None else []
+        # The other GPUs come first in CpuGraph, so skip their colors to give each GPU the same one in both graphs
+        others = max(len(usage_cards()), 1 if self.sensors["gpu"] else 0)
         # Do not reserve a legend entry or a graph line for hardware which
         # does not report this kind of temperature.
-        self.temperature_kinds = []
+        self.temperature_sources = []   # a kind of sensor or an NVML device, for each series
         series = []
         current_usage = []
         for kind in TEMPERATURE_CHIPS:
-            value = self.current_temperature(kind)
-            if value is not None:
-                self.temperature_kinds.append(kind)
-                series.append(TEMPERATURE_SERIES[kind])
-                current_usage.append(value)
+            candidates = [(kind, TEMPERATURE_SERIES[kind])]
+            if kind == "gpu" and devices:
+                names = nvml.short_names() if others or len(devices) > 1 else ["GPU"]
+                candidates += [(device, (name, GPU_COLORS[(others + index) % len(GPU_COLORS)]))
+                               for index, (device, name) in enumerate(zip(devices, names))]
+            for source, entry in candidates:
+                value = self.current_temperature(source)
+                if value is not None:
+                    self.temperature_sources.append(source)
+                    series.append(entry)
+                    current_usage.append(value)
         super().__init__(series)
         self.current_usage = current_usage
 
-    def current_temperature(self, kind):
-        """Returns the highest temperature of a kind of sensor in degrees Celsius, or None if it can't be read."""
-        value = read_temperature(self.sensors[kind])
-        if value is None and kind == "gpu" and self.nvml is not None:
-            value = self.nvml.temperature()
-        return value
+    def current_temperature(self, source):
+        """Returns the highest temperature of a kind of sensor, or the temperature of an NVML device, in degrees
+        Celsius, or None if it can't be read."""
+        return read_temperature(self.sensors[source]) if isinstance(source, str) else source.temperature()
 
     def available(self):
         """Returns True if at least one temperature could be read."""
@@ -484,8 +510,8 @@ class TemperatureGraph(Graph):
 
     def refresh(self):
         current_usage = []
-        for kind in self.temperature_kinds:
-            current_usage.append(self.current_temperature(kind))
+        for source in self.temperature_sources:
+            current_usage.append(self.current_temperature(source))
         self.add_sample(current_usage)
 
     def format_tick(self, value):

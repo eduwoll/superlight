@@ -4,7 +4,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Pango
 
 from superlight import MARGIN, _, format_size
-from superlight.common_graphs import (DISK_SERIES, NETWORK_SERIES, SERIES, Alignment, CoreGraph, CpuGraph, DiskGraph,
+from superlight.common_graphs import (DISK_SERIES, NETWORK_SERIES, Alignment, CoreGraph, CpuGraph, DiskGraph,
                                       FanGraph, NetworkGraph, TemperatureGraph, build_legend, draw_swatch,
                                       format_legend_name, format_rate, is_showing, set_legend, set_named_legend)
 
@@ -36,7 +36,7 @@ class ResourcesPage(Gtk.ScrolledWindow):
         page.set_vexpand(True)
         self.legend_labels = []
         self.legend_markers = []
-        legend = build_legend(2, 24, [(rgb, _("Collecting data…")) for _name, rgb in SERIES],
+        legend = build_legend(2, 24, [(rgb, _("Collecting data…")) for _name, rgb in self.cpu_graph.series],
                              self.legend_labels, self.legend_markers)
         page.pack_start(self.section("overall", _("Overall usage"), self.cpu_graph, legend), False, True, 0)
         self.core_labels = []
@@ -163,30 +163,32 @@ class ResourcesPage(Gtk.ScrolledWindow):
             text = _("Offline") if value is None else "%.0f%%" % value
             set_named_legend(label, name, text, "100%")
             marker.set_fraction(None if value is None else value / 100)
-        cpu, gpu, memory, swap = self.cpu_graph.current_usage
+        cpu, *gpu_usage, memory, swap = self.cpu_graph.current_usage
         used, total, swap_used, swap_total = self.cpu_graph.memory_usage
         labels = self.legend_labels
         markers = self.legend_markers
         set_named_legend(labels[0], _("CPU"), "%.0f%%" % cpu, "100%")
         markers[0].set_fraction(cpu / 100)
-        if gpu is not None:
-            gpu_name = self.cpu_graph.gpu_usage[1]
-            set_named_legend(labels[1], _("GPU"), "%.0f%% (%s)" % (gpu, gpu_name), "100%% (%s)" % gpu_name)
-            markers[1].set_fraction(gpu / 100)
-        else:
-            set_named_legend(labels[1], _("GPU"), _("Usage unavailable from driver"))
-            markers[1].set_fraction(None)
-        set_named_legend(labels[2], _("Memory"), "%.0f%% (%s / %s)" % (memory, format_size(used), format_size(total)),
+        for index, gpu in enumerate(gpu_usage, 1):
+            title = _("GPU") if len(gpu_usage) == 1 else "%s %d" % (_("GPU"), index)
+            if gpu is not None:
+                gpu_name = self.cpu_graph.gpus[index - 1][1]
+                set_named_legend(labels[index], title, "%.0f%% (%s)" % (gpu, gpu_name), "100%% (%s)" % gpu_name)
+                markers[index].set_fraction(gpu / 100)
+            else:
+                set_named_legend(labels[index], title, _("Usage unavailable from driver"))
+                markers[index].set_fraction(None)
+        set_named_legend(labels[-2], _("Memory"), "%.0f%% (%s / %s)" % (memory, format_size(used), format_size(total)),
                          "100%% (%s / %s)" % (format_size(total), format_size(total)))
-        markers[2].set_fraction(memory / 100)
+        markers[-2].set_fraction(memory / 100)
         if swap_total:
-            set_named_legend(labels[3], _("Swap"), "%.0f%% (%s / %s)" % (swap, format_size(swap_used),
-                                                                        format_size(swap_total)),
+            set_named_legend(labels[-1], _("Swap"), "%.0f%% (%s / %s)" % (swap, format_size(swap_used),
+                                                                         format_size(swap_total)),
                              "100%% (%s / %s)" % (format_size(swap_total), format_size(swap_total)))
-            markers[3].set_fraction(swap / 100)
+            markers[-1].set_fraction(swap / 100)
         else:
-            set_named_legend(labels[3], _("Swap"), _("Not configured"))
-            markers[3].set_fraction(None)
+            set_named_legend(labels[-1], _("Swap"), _("Not configured"))
+            markers[-1].set_fraction(None)
         for index, label in enumerate(self.temperature_labels):
             name, _rgb = self.temperature_graph.series[index]
             name = _(name)
